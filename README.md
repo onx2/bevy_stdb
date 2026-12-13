@@ -344,6 +344,26 @@ When a reconnect succeeds:
 
 Each reconnect is a new SpacetimeDB connection with an empty client cache. The re-applied subscriptions deliver every matching row again as an insert, and rows deleted while the client was offline never arrive as deletes. If you mirror a table into entities or resources, clear the mirror when `ReadStdbConnectedMessage` reports a connection, before applying that frame's table changes.
 
+### Session resume
+
+The SDK (2.18+) can also resume a lost session in place. Enable it with `StdbPlugin::with_session_resume`:
+
+```rust
+.with_session_resume(AutomaticReconnectOptions::default()) // 1s to 30s backoff, with jitter
+```
+
+A resumed session is the same connection: the `StdbConnection` resource, its client cache, table callbacks and subscriptions all stay in place, and so does the identity. Instead of a disconnect and a new connection, the app sees:
+
+- `ReadStdbReconnectingMessage` before each attempt, with the attempt number, the delay and the error that ended the session or the previous attempt. Meanwhile `StdbConnection::is_active()` is `false` and `StdbConnection::is_reconnecting()` is `true`.
+- `ReadStdbReconnectedMessage` once the session is back. No `StdbConnectedMessage` is sent for it.
+- `ReadStdbSubscriptionAppliedMessage` again for every subscription. The SDK replaces its cache with the replayed rows in one update, so row messages report what changed while the client was away, deletes included. Mirrors do not need clearing.
+
+The SDK retries without a limit. It stops only on a close this client requested, or a token it cannot refresh; a `StdbDisconnectedMessage` then follows, which `with_reconnect` can still retry with a new connection. The two combine: session resume handles dropped sockets, reconnect handles failed first connections and sessions that could not be resumed.
+
+When the token is about to expire or the server rejects it, the resume uses the newest token given to `StdbCommands::set_token` (or a connect option), falling back to the token the server issued the session, which keeps guests resumable. Keep the token fresh with `set_token` if your app refreshes it.
+
+The server still runs `client_disconnected` for the lost connection and `client_connected` for the resumed one, so per-connection server state is rebuilt as usual.
+
 ## Using commands
 
 Use `StdbCommands<C, M>` to connect or disconnect at runtime, optionally overriding the token, URI, or database name configured on the plugin.

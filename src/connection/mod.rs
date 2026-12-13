@@ -9,7 +9,8 @@ use crate::{
     commands::StdbConnectOptions,
     message::{
         DisconnectIntent, StdbConnectErrorMessage, StdbConnectedMessage, StdbDisconnectedMessage,
-        StdbDriverErrorMessage, StdbReconnectExhaustedMessage,
+        StdbDriverErrorMessage, StdbReconnectExhaustedMessage, StdbReconnectedMessage,
+        StdbReconnectingMessage,
     },
     reader::{ReadStdbConnectErrorMessage, ReadStdbConnectedMessage, ReadStdbDisconnectedMessage},
     set::StdbSet,
@@ -24,12 +25,66 @@ pub use reconnect::StdbReconnectOptions;
 pub(crate) use reconnect::{ReconnectPlugin, end_reconnect_cycle};
 use spacetimedb_sdk::{
     __codegen::{DbConnection, SpacetimeModule},
-    Compression, ConnectionId, DbConnectionBuilder, DbContext, Identity, Result,
+    AutomaticReconnectOptions, Compression, ConnectionId, DbConnectionBuilder, DbContext, Error,
+    Identity, NextReconnect, Result,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+/// The authentication token for future connection attempts, shared with the SDK's token provider
+/// so a session resume can use a token set after the connection was built.
+#[derive(Clone, Default)]
+pub(crate) struct SharedToken(Arc<Mutex<Option<String>>>);
+
+impl SharedToken {
+    pub(crate) fn new(token: Option<String>) -> Self {
+        Self(Arc::new(Mutex::new(token)))
+    }
+
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn set(&self, token: Option<String>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = token;
+    }
+}
+
+/// What a closed socket means for the app.
+#[derive(Debug)]
+enum DisconnectReport {
+    /// The SDK resumes the session; the connection stays in place.
+    Resuming(StdbReconnectingMessage),
+    /// The connection is over.
+    Closed(StdbDisconnectedMessage),
+}
+
+/// Classifies an SDK `on_disconnect` call.
+///
+/// `requested` is whether this client asked for the close: the SDK never resumes such a close, and
+/// it reports both kinds of close without an error, so only this flag tells them apart. `next` is
+/// the SDK's announcement of a session resume.
+fn report_disconnect(
+    requested: bool,
+    err: Option<Error>,
+    next: Option<NextReconnect>,
+) -> DisconnectReport {
+    match (requested, next) {
+        (false, Some(next)) => DisconnectReport::Resuming(StdbReconnectingMessage {
+            attempt: next.attempt,
+            delay: next.delay,
+            error: err,
+        }),
+        (true, _) => DisconnectReport::Closed(StdbDisconnectedMessage {
+            result: Ok(DisconnectIntent::Requested),
+        }),
+        (false, None) => DisconnectReport::Closed(StdbDisconnectedMessage {
+            result: err.map_or(Ok(DisconnectIntent::Lost), Err),
+        }),
+    }
+}
 
 /// Stores the in-flight task for a pending connection attempt.
 #[derive(Resource)]
@@ -70,11 +125,17 @@ pub(crate) struct StdbConnectionConfig<
     /// The URI of the SpacetimeDB host.
     pub(crate) uri: String,
     /// Optional authentication token.
-    pub(crate) token: Option<String>,
+    pub(crate) token: SharedToken,
     /// The configured connection driver.
     driver: ConnectionDriver<C>,
     /// Compression configuration for the connection.
     compression: Compression,
+    /// SDK session resume, if enabled.
+    session_resume: Option<AutomaticReconnectOptions>,
+    /// Sender for SDK session resume attempts.
+    reconnecting_tx: Sender<StdbReconnectingMessage>,
+    /// Sender for sessions the SDK resumed.
+    reconnected_tx: Sender<StdbReconnectedMessage>,
     /// Sender used by the SpacetimeDB on-connect callback.
     connected_tx: Sender<StdbConnectedMessage>,
     /// Sender used by the SpacetimeDB on-disconnect callback.
@@ -95,6 +156,9 @@ where
             token: self.token.clone(),
             driver: self.driver.clone(),
             compression: self.compression,
+            session_resume: self.session_resume,
+            reconnecting_tx: self.reconnecting_tx.clone(),
+            reconnected_tx: self.reconnected_tx.clone(),
             connected_tx: self.connected_tx.clone(),
             disconnected_tx: self.disconnected_tx.clone(),
             connect_error_tx: self.connect_error_tx.clone(),
@@ -119,30 +183,72 @@ where
         let connected_tx = self.connected_tx.current();
         let disconnected_tx = self.disconnected_tx.current();
         let connect_error_tx = self.connect_error_tx.current();
+        let reconnecting_tx = self.reconnecting_tx.current();
+        let disconnect_reconnecting_tx = self.reconnecting_tx.current();
+        let reconnected_tx = self.reconnected_tx.current();
+        // The token the server issued this session, for resuming a session that never had an
+        // application token (a guest).
+        let session_token = SharedToken::default();
+        let issued_token = session_token.clone();
+        let resumed_token = session_token.clone();
 
-        DbConnectionBuilder::<M>::new()
+        let builder = DbConnectionBuilder::<M>::new()
             .with_database_name(self.database_name.clone())
             .with_uri(self.uri.clone())
-            .with_token(self.token.clone())
+            .with_token(self.token.get())
             .with_compression(self.compression)
             .on_connect(move |_ctx, id, token| {
+                issued_token.set(Some(token.to_string()));
                 let _ = connected_tx.send(StdbConnectedMessage {
                     identity: id,
                     access_token: token.to_string(),
                 });
             })
-            // The SDK's third argument announces an automatic reconnect, which is never enabled
-            // here, so it is always `None`.
-            .on_disconnect(move |_ctx, err, _next| {
-                let result = if disconnect_requested.swap(false, Ordering::AcqRel) {
-                    Ok(DisconnectIntent::Requested)
-                } else {
-                    err.map_or(Ok(DisconnectIntent::Lost), Err)
-                };
-                let _ = disconnected_tx.send(StdbDisconnectedMessage { result });
+            // `next` is `Some` only while the SDK resumes the session (see `with_session_resume`).
+            .on_disconnect(move |_ctx, err, next| {
+                let requested = disconnect_requested.swap(false, Ordering::AcqRel);
+                match report_disconnect(requested, err, next) {
+                    DisconnectReport::Resuming(msg) => {
+                        let _ = disconnect_reconnecting_tx.send(msg);
+                    }
+                    DisconnectReport::Closed(msg) => {
+                        let _ = disconnected_tx.send(msg);
+                    }
+                }
             })
-            .on_connect_error(move |_ctx, err, _next| {
-                let _ = connect_error_tx.send(StdbConnectErrorMessage { err });
+            .on_connect_error(move |_ctx, err, next| match next {
+                Some(next) => {
+                    let _ = reconnecting_tx.send(StdbReconnectingMessage {
+                        attempt: next.attempt,
+                        delay: next.delay,
+                        error: Some(err),
+                    });
+                }
+                None => {
+                    let _ = connect_error_tx.send(StdbConnectErrorMessage { err });
+                }
+            });
+
+        let Some(options) = self.session_resume else {
+            return builder;
+        };
+        let app_token = self.token.clone();
+        builder
+            .with_automatic_reconnect_options(options)
+            .with_token_provider(move || {
+                let token = app_token.get().or_else(|| session_token.get());
+                async move {
+                    token.ok_or_else(|| spacetimedb_sdk::Error::TokenProvider {
+                        message: "No token available to resume the session".into(),
+                    })
+                }
+            })
+            .on_automatic_reconnect(move |_ctx, id, token| {
+                resumed_token.set(Some(token.to_string()));
+                let _ = reconnected_tx.send(StdbReconnectedMessage {
+                    identity: id,
+                    access_token: token.to_string(),
+                });
             })
     }
 
@@ -207,8 +313,18 @@ impl<T: DbContext> StdbConnection<T> {
     }
 
     /// Returns `true` if the underlying SDK connection is currently active.
+    ///
+    /// This is `false` while the SDK resumes a lost session; see [`Self::is_reconnecting`].
     pub fn is_active(&self) -> bool {
         self.conn.is_active()
+    }
+
+    /// Returns `true` while the SDK waits for or establishes a session resume.
+    ///
+    /// Only possible with [`StdbPlugin::with_session_resume`](crate::prelude::StdbPlugin::with_session_resume).
+    /// The client cache keeps its last state meanwhile.
+    pub fn is_reconnecting(&self) -> bool {
+        self.conn.is_reconnecting()
     }
 
     /// Closes the connection to the SpacetimeDB server.
@@ -270,6 +386,8 @@ pub(crate) struct StdbConnectionPlugin<
     pub driver: ConnectionDriver<C>,
     /// Compression configuration for the connection.
     pub compression: Compression,
+    /// SDK session resume, if enabled.
+    pub session_resume: Option<AutomaticReconnectOptions>,
 }
 
 impl<
@@ -282,14 +400,19 @@ impl<
         register_channel::<StdbConnectedMessage>(app);
         register_channel::<StdbDisconnectedMessage>(app);
         register_channel::<StdbConnectErrorMessage>(app);
+        register_channel::<StdbReconnectingMessage>(app);
+        register_channel::<StdbReconnectedMessage>(app);
 
         let world = app.world();
         app.insert_resource(StdbConnectionConfig::<C, M> {
             database_name: self.database_name.clone(),
             uri: self.uri.clone(),
-            token: self.token.clone(),
+            token: SharedToken::new(self.token.clone()),
             driver: self.driver.clone(),
             compression: self.compression,
+            session_resume: self.session_resume,
+            reconnecting_tx: channel_sender::<StdbReconnectingMessage>(world),
+            reconnected_tx: channel_sender::<StdbReconnectedMessage>(world),
             connected_tx: channel_sender::<StdbConnectedMessage>(world),
             disconnected_tx: channel_sender::<StdbDisconnectedMessage>(world),
             connect_error_tx: channel_sender::<StdbConnectErrorMessage>(world),
@@ -353,7 +476,7 @@ where
             config.database_name = database_name;
         }
         if let Some(token) = options.token {
-            config.token = Some(token);
+            config.token.set(Some(token));
         }
         config.build_connection()
     };
@@ -391,8 +514,10 @@ where
     };
 
     // A requested close the callback has not reported yet: either this one, or an earlier one
-    // still waiting for the server.
-    let unreported = conn.is_active() || conn.disconnect_requested.load(Ordering::Acquire);
+    // still waiting for the server. A session being resumed is open as far as the app knows.
+    let unreported = conn.is_active()
+        || conn.is_reconnecting()
+        || conn.disconnect_requested.load(Ordering::Acquire);
     let _ = conn.disconnect();
     if unreported {
         world.write_message(StdbDisconnectedMessage {
@@ -442,7 +567,8 @@ fn poll_pending_connection<
 /// Removes the [`StdbConnection`] once the SDK reports it closed.
 ///
 /// A connection that closes before its handshake completes is reported as a connect error, so
-/// connect errors are checked as well as disconnects.
+/// connect errors are checked as well as disconnects. A connection the SDK is resuming is kept,
+/// even when it dropped in the same frame it connected.
 fn sync_connection_resource<C: DbContext + Send + Sync + 'static>(
     mut connected: ReadStdbConnectedMessage,
     mut disconnected: ReadStdbDisconnectedMessage,
@@ -452,7 +578,67 @@ fn sync_connection_resource<C: DbContext + Send + Sync + 'static>(
 ) {
     let reported =
         connected.read().count() + disconnected.read().count() + connect_errors.read().count();
-    if reported > 0 && conn.is_some_and(|conn| !conn.is_active()) {
+    if reported > 0 && conn.is_some_and(|conn| !conn.is_active() && !conn.is_reconnecting()) {
         commands.remove_resource::<StdbConnection<C>>();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn next() -> Option<NextReconnect> {
+        Some(NextReconnect {
+            attempt: 1,
+            delay: Duration::from_secs(1),
+        })
+    }
+
+    #[test]
+    fn a_lost_session_with_a_scheduled_resume_is_reported_as_resuming() {
+        let report = report_disconnect(false, Some(Error::Disconnected), next());
+        let DisconnectReport::Resuming(msg) = report else {
+            panic!("expected a resume, got {report:?}");
+        };
+        assert_eq!((msg.attempt, msg.delay), (1, Duration::from_secs(1)));
+        assert!(matches!(msg.error, Some(Error::Disconnected)));
+    }
+
+    #[test]
+    fn a_requested_close_is_never_reported_as_resuming() {
+        for next in [next(), None] {
+            let report = report_disconnect(true, None, next);
+            assert!(matches!(
+                report,
+                DisconnectReport::Closed(StdbDisconnectedMessage {
+                    result: Ok(DisconnectIntent::Requested)
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_lost_session_without_a_resume_is_reported_as_lost_or_failed() {
+        assert!(matches!(
+            report_disconnect(false, None, None),
+            DisconnectReport::Closed(StdbDisconnectedMessage {
+                result: Ok(DisconnectIntent::Lost)
+            })
+        ));
+        assert!(matches!(
+            report_disconnect(false, Some(Error::Disconnected), None),
+            DisconnectReport::Closed(StdbDisconnectedMessage { result: Err(_) })
+        ));
+    }
+
+    #[test]
+    fn a_shared_token_is_seen_by_every_clone() {
+        let token = SharedToken::new(None);
+        let provider_view = token.clone();
+        token.set(Some("fresh".into()));
+        assert_eq!(provider_view.get().as_deref(), Some("fresh"));
+        token.set(None);
+        assert_eq!(provider_view.get(), None);
     }
 }

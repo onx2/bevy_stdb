@@ -9,7 +9,7 @@ use bevy_app::{App, Plugin, PreUpdate};
 use bevy_ecs::prelude::{IntoScheduleConfigs, Message};
 use spacetimedb_sdk::{
     __codegen::{DbConnection, SpacetimeModule, SubscriptionBuilder},
-    Compression, DbContext, SubscriptionHandle,
+    AutomaticReconnectOptions, Compression, DbContext, SubscriptionHandle,
 };
 use std::{hash::Hash, sync::Arc};
 
@@ -60,6 +60,7 @@ pub struct StdbPlugin<
     eager_connection: bool,
     driver: Option<ConnectionDriver<C>>,
     reconnect_options: Option<StdbReconnectOptions>,
+    session_resume: Option<AutomaticReconnectOptions>,
     subscriptions_initializer: Option<fn(&mut App)>,
     table_registry: TableRegistry<C>,
     channel_registrations: Vec<fn(&mut App)>,
@@ -77,6 +78,7 @@ impl<C: DbConnection<Module = M> + DbContext + Send + Sync, M: SpacetimeModule<D
             eager_connection: false,
             driver: None,
             reconnect_options: None,
+            session_resume: None,
             subscriptions_initializer: None,
             table_registry: TableRegistry::default(),
             channel_registrations: Vec::new(),
@@ -493,6 +495,35 @@ impl<C: DbConnection<Module = M> + DbContext + Send + Sync, M: SpacetimeModule<D
         self.reconnect_options = Some(reconnect_config);
         self
     }
+
+    /// Lets the SDK resume a lost session in place, with exponential backoff between attempts.
+    ///
+    /// Unlike [`Self::with_reconnect`], which builds a new connection, a resumed session keeps the
+    /// [`StdbConnection`](crate::prelude::StdbConnection) resource, its client cache, row
+    /// callbacks and subscriptions, and the same identity. Progress is reported through
+    /// [`StdbReconnectingMessage`](crate::prelude::StdbReconnectingMessage) and
+    /// [`StdbReconnectedMessage`](crate::prelude::StdbReconnectedMessage) instead of disconnect
+    /// and connect messages.
+    ///
+    /// The SDK resumes only a session that had connected, and stops on a close this client
+    /// requested or a rejected token it cannot refresh. A
+    /// [`StdbDisconnectedMessage`](crate::prelude::StdbDisconnectedMessage) then follows, which
+    /// [`Self::with_reconnect`] can still retry with a new connection.
+    ///
+    /// When the retained token is about to expire or is rejected, the resume uses the newest token
+    /// given to [`StdbCommands::set_token`](crate::prelude::StdbCommands::set_token) or a connect
+    /// option, falling back to the token the server issued this session.
+    ///
+    /// The server still runs `client_disconnected` for the lost connection and
+    /// `client_connected` for the resumed one.
+    pub fn with_session_resume(mut self, options: AutomaticReconnectOptions) -> Self {
+        assert!(
+            self.session_resume.is_none(),
+            "`with_session_resume()` may only be called once"
+        );
+        self.session_resume = Some(options);
+        self
+    }
 }
 
 impl<
@@ -549,6 +580,7 @@ impl<
                 "No connection driver set. Use with_background_driver() or with_frame_driver()",
             ),
             compression: self.compression.unwrap_or_default(),
+            session_resume: self.session_resume,
         });
 
         app.add_plugins(self.table_registry.plugin());

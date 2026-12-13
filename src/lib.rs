@@ -113,19 +113,22 @@ pub mod prelude {
         message::{
             DisconnectIntent, MaybeRowCtx, RowCtx, RowEvent, StdbConnectErrorMessage,
             StdbConnectedMessage, StdbDisconnectedMessage, StdbDriverErrorMessage,
-            StdbReconnectExhaustedMessage, StdbSubscriptionAppliedMessage,
-            StdbSubscriptionErrorMessage, TableChange,
+            StdbReconnectExhaustedMessage, StdbReconnectedMessage, StdbReconnectingMessage,
+            StdbSubscriptionAppliedMessage, StdbSubscriptionErrorMessage, TableChange,
         },
         plugin::StdbPlugin,
         reader::{
             Deleted, Inserted, InsertedOrUpdated, ReadDeleteMessage, ReadInsertMessage,
             ReadInsertUpdateMessage, ReadStdbConnectErrorMessage, ReadStdbConnectedMessage,
             ReadStdbDisconnectedMessage, ReadStdbDriverErrorMessage,
-            ReadStdbReconnectExhaustedMessage, ReadStdbSubscriptionAppliedMessage,
+            ReadStdbReconnectExhaustedMessage, ReadStdbReconnectedMessage,
+            ReadStdbReconnectingMessage, ReadStdbSubscriptionAppliedMessage,
             ReadStdbSubscriptionErrorMessage, ReadTableChangeMessage, ReadUpdateMessage, Updated,
         },
         set::StdbSet,
         subscription::StdbSubscriptions,
         table::{OnDelete, OnInsert, OnUpdate, TableCapability, TableSource},
     };
+    /// Backoff bounds for [`StdbPlugin::with_session_resume`](crate::prelude::StdbPlugin::with_session_resume).
+    pub use spacetimedb_sdk::AutomaticReconnectOptions;
 }

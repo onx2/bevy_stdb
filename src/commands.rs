@@ -117,8 +117,8 @@ where
     /// the configured token; use this command to explicitly remove it.
     pub fn clear_token(&mut self) {
         self.commands.queue(|world: &mut World| {
-            if let Some(mut config) = world.get_resource_mut::<StdbConnectionConfig<C, M>>() {
-                config.token = None;
+            if let Some(config) = world.get_resource::<StdbConnectionConfig<C, M>>() {
+                config.token.set(None);
             }
         });
     }
@@ -126,12 +126,14 @@ where
     /// Sets the authentication token in the SpacetimeDB connection config.
     ///
     /// This does not immediately reconnect with the new token but instead
-    /// will be used for future connection attempts.
+    /// will be used for future connection attempts, including a session resume
+    /// (see [`StdbPlugin::with_session_resume`](crate::prelude::StdbPlugin::with_session_resume))
+    /// that needs a fresh token.
     pub fn set_token(&mut self, token: impl Into<String>) {
         let token = token.into();
         self.commands.queue(move |world: &mut World| {
-            if let Some(mut config) = world.get_resource_mut::<StdbConnectionConfig<C, M>>() {
-                config.token = Some(token);
+            if let Some(config) = world.get_resource::<StdbConnectionConfig<C, M>>() {
+                config.token.set(Some(token));
             }
         });
     }
