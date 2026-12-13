@@ -131,7 +131,9 @@ where
                     access_token: token.to_string(),
                 });
             })
-            .on_disconnect(move |_ctx, err| {
+            // The SDK's third argument announces an automatic reconnect, which is never enabled
+            // here, so it is always `None`.
+            .on_disconnect(move |_ctx, err, _next| {
                 let result = if disconnect_requested.swap(false, Ordering::AcqRel) {
                     Ok(DisconnectIntent::Requested)
                 } else {
@@ -139,7 +141,7 @@ where
                 };
                 let _ = disconnected_tx.send(StdbDisconnectedMessage { result });
             })
-            .on_connect_error(move |_ctx, err| {
+            .on_connect_error(move |_ctx, err, _next| {
                 let _ = connect_error_tx.send(StdbConnectErrorMessage { err });
             })
     }

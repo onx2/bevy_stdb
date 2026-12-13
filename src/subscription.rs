@@ -218,9 +218,11 @@ where
 
             let handle = conn
                 .subscription_builder()
+                // `FnMut` since SDK 2.18: an automatic reconnect applies the subscription again.
                 .on_applied(move |_ctx| {
-                    let _ =
-                        applied_sender.send(StdbSubscriptionAppliedMessage { key: applied_key });
+                    let _ = applied_sender.send(StdbSubscriptionAppliedMessage {
+                        key: applied_key.clone(),
+                    });
                 })
                 .on_error(move |_ctx, err| {
                     let _ = error_sender.send(StdbSubscriptionErrorMessage {
