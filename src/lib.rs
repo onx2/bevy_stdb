@@ -104,6 +104,8 @@ mod table;
 
 /// Common imports for `bevy_stdb`.
 pub mod prelude {
+    /// The generation-tagged channel sender returned by [`StdbChannels::sender`].
+    pub use crate::channel_bridge::Sender;
     pub use crate::{
         channel_bridge::StdbChannels,
         commands::{StdbCommands, StdbConnectOptions},
@@ -111,23 +113,22 @@ pub mod prelude {
         message::{
             DisconnectIntent, MaybeRowCtx, RowCtx, RowEvent, StdbConnectErrorMessage,
             StdbConnectedMessage, StdbDisconnectedMessage, StdbDriverErrorMessage,
-            StdbReconnectExhaustedMessage, StdbSubscriptionAppliedMessage,
-            StdbSubscriptionErrorMessage, TableChange,
+            StdbReconnectExhaustedMessage, StdbReconnectedMessage, StdbReconnectingMessage,
+            StdbSubscriptionAppliedMessage, StdbSubscriptionErrorMessage, TableChange,
         },
         plugin::StdbPlugin,
         reader::{
             Deleted, Inserted, InsertedOrUpdated, ReadDeleteMessage, ReadInsertMessage,
             ReadInsertUpdateMessage, ReadStdbConnectErrorMessage, ReadStdbConnectedMessage,
             ReadStdbDisconnectedMessage, ReadStdbDriverErrorMessage,
-            ReadStdbReconnectExhaustedMessage, ReadStdbSubscriptionAppliedMessage,
+            ReadStdbReconnectExhaustedMessage, ReadStdbReconnectedMessage,
+            ReadStdbReconnectingMessage, ReadStdbSubscriptionAppliedMessage,
             ReadStdbSubscriptionErrorMessage, ReadTableChangeMessage, ReadUpdateMessage, Updated,
         },
         set::StdbSet,
         subscription::StdbSubscriptions,
         table::{OnDelete, OnInsert, OnUpdate, TableCapability, TableSource},
     };
-    /// The channel sender returned by [`StdbChannels::sender`].
-    ///
-    /// Re-exported so apps can name it without depending on `crossbeam-channel` themselves.
-    pub use crossbeam_channel::Sender;
+    /// Backoff bounds for [`StdbPlugin::with_session_resume`](crate::prelude::StdbPlugin::with_session_resume).
+    pub use spacetimedb_sdk::AutomaticReconnectOptions;
 }

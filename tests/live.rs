@@ -6,9 +6,9 @@
 //! cargo test --test live -- --ignored --test-threads 1 --skip a_server_restart
 //! ```
 //!
-//! `a_server_restart_is_reported_as_lost_and_recovered_from` needs the server restarted while it
-//! runs, so it is skipped above; run it on its own with `--exact` and restart the server when it
-//! prints `connected; restart the server now`.
+//! The `a_server_restart_*` tests need the server restarted while they run, so they are skipped
+//! above; run each on its own with `--exact` and restart the server when it prints
+//! `connected; restart the server now`.
 // The generated bindings select their native API by target, the SDK by feature, so they cannot
 // compile natively once `--all-features` turns `browser` on.
 #![cfg(not(feature = "browser"))]
@@ -175,6 +175,8 @@ struct Log {
     applied: usize,
     inserts: usize,
     disconnects: Vec<String>,
+    resuming: usize,
+    resumed: usize,
 }
 
 fn record(
@@ -192,8 +194,28 @@ fn record(
     }
 }
 
+fn record_resume(
+    mut log: ResMut<Log>,
+    mut resuming: ReadStdbReconnectingMessage,
+    mut resumed: ReadStdbReconnectedMessage,
+) {
+    log.resuming += resuming.read().count();
+    log.resumed += resumed.read().count();
+}
+
 fn background_app() -> App {
     recording_app(support::plugin())
+}
+
+fn resuming_app() -> App {
+    let mut app = recording_app(
+        support::plugin().with_session_resume(AutomaticReconnectOptions {
+            min_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(2),
+        }),
+    );
+    app.add_systems(Update, record_resume);
+    app
 }
 
 fn frame_driven_app() -> App {
@@ -286,4 +308,38 @@ fn a_server_restart_is_reported_as_lost_and_recovered_from() {
     eprintln!("disconnects: {:?}", log.disconnects);
     assert!(!log.disconnects.is_empty());
     assert!(log.disconnects.iter().all(|d| d != "Ok(Requested)"));
+}
+
+#[test]
+#[ignore = "restart the local SpacetimeDB while this runs"]
+fn a_server_restart_is_resumed_in_place_with_session_resume() {
+    let mut app = resuming_app();
+    run_until(
+        &mut app,
+        Duration::from_secs(10),
+        "the first subscription",
+        |app| app.world().resource::<Log>().applied == 1,
+    );
+    let identity = app.world().resource::<Conn>().identity();
+    eprintln!("connected; restart the server now");
+
+    run_until(
+        &mut app,
+        Duration::from_secs(120),
+        "the session resume",
+        |app| {
+            let log = app.world().resource::<Log>();
+            log.resumed == 1 && log.applied == 2
+        },
+    );
+
+    let log = app.world().resource::<Log>();
+    eprintln!("resume attempts announced: {}", log.resuming);
+    assert!(log.resuming > 0);
+    // The same connection carried on: no new connection, no disconnect, same identity.
+    assert_eq!(log.connected, 1);
+    assert!(log.disconnects.is_empty(), "{:?}", log.disconnects);
+    let conn = app.world().resource::<Conn>();
+    assert!(conn.is_active() && !conn.is_reconnecting());
+    assert_eq!(conn.identity(), identity);
 }

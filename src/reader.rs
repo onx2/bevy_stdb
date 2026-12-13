@@ -6,7 +6,8 @@ use crate::{
     message::{
         MaybeRowCtx, RowCtx, RowEvent, StdbConnectErrorMessage, StdbConnectedMessage,
         StdbDisconnectedMessage, StdbDriverErrorMessage, StdbReconnectExhaustedMessage,
-        StdbSubscriptionAppliedMessage, StdbSubscriptionErrorMessage, TableChange,
+        StdbReconnectedMessage, StdbReconnectingMessage, StdbSubscriptionAppliedMessage,
+        StdbSubscriptionErrorMessage, TableChange,
     },
     table::{BoundStreams, RowCallback},
 };
@@ -289,6 +290,12 @@ pub type ReadStdbDisconnectedMessage<'w, 's> = MessageReader<'w, 's, StdbDisconn
 
 /// Reads failed SpacetimeDB connection attempts.
 pub type ReadStdbConnectErrorMessage<'w, 's> = MessageReader<'w, 's, StdbConnectErrorMessage>;
+
+/// Reads the SDK starting or retrying a session resume.
+pub type ReadStdbReconnectingMessage<'w, 's> = MessageReader<'w, 's, StdbReconnectingMessage>;
+
+/// Reads sessions the SDK resumed.
+pub type ReadStdbReconnectedMessage<'w, 's> = MessageReader<'w, 's, StdbReconnectedMessage>;
 
 /// Reads the reconnect cycle giving up, once
 /// [`StdbReconnectOptions::max_attempts`](crate::prelude::StdbReconnectOptions::max_attempts)

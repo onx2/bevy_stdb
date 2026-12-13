@@ -5,7 +5,7 @@ use spacetimedb_sdk::{
     __codegen::{AbstractEventContext, InModule, SpacetimeModule},
     Error, Identity,
 };
-use std::{any::type_name, fmt};
+use std::{any::type_name, fmt, time::Duration};
 
 /// Event metadata associated with row callbacks for a SpacetimeDB row type.
 pub type RowEvent<T> =
@@ -136,6 +136,35 @@ pub struct StdbConnectErrorMessage {
     pub err: Error,
 }
 
+/// A [`Message`] sent while the SDK resumes a lost session.
+///
+/// Only sent with [`StdbPlugin::with_session_resume`](crate::prelude::StdbPlugin::with_session_resume).
+/// The [`StdbConnection`](crate::prelude::StdbConnection) resource, its client cache and its
+/// subscriptions stay in place; [`StdbConnection::is_reconnecting`](crate::prelude::StdbConnection::is_reconnecting)
+/// is `true` until [`StdbReconnectedMessage`] arrives. When the SDK gives up, a
+/// [`StdbDisconnectedMessage`] follows as for any lost connection.
+#[derive(Message, Debug)]
+pub struct StdbReconnectingMessage {
+    /// The upcoming attempt, starting at one.
+    pub attempt: u32,
+    /// How long the SDK waits before that attempt.
+    pub delay: Duration,
+    /// Why the connection or the previous attempt failed, if the SDK reported an error.
+    pub error: Option<Error>,
+}
+
+/// A [`Message`] sent when the SDK resumed a lost session.
+///
+/// The identity is unchanged, and the SDK has replayed the active subscriptions. No
+/// [`StdbConnectedMessage`] is sent for a resumed session.
+#[derive(Message, Debug)]
+pub struct StdbReconnectedMessage {
+    /// The connection [`Identity`].
+    pub identity: Identity,
+    /// The access token the resumed session uses.
+    pub access_token: String,
+}
+
 /// A [`Message`] sent when reconnecting gives up.
 ///
 /// Sent once [`StdbReconnectOptions::max_attempts`](crate::prelude::StdbReconnectOptions::max_attempts)
@@ -163,6 +192,10 @@ pub struct StdbDriverErrorMessage {
 }
 
 /// A [`Message`] sent when a subscription is applied.
+///
+/// With [`StdbPlugin::with_session_resume`](crate::prelude::StdbPlugin::with_session_resume), it is
+/// sent again for every subscription after each resumed session, once the SDK has replaced its
+/// cache with the replayed rows.
 #[derive(Message, Clone, Debug)]
 pub struct StdbSubscriptionAppliedMessage<K> {
     /// The subscription key associated with the applied subscription.

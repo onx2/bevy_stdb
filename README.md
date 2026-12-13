@@ -344,6 +344,26 @@ When a reconnect succeeds:
 
 Each reconnect is a new SpacetimeDB connection with an empty client cache. The re-applied subscriptions deliver every matching row again as an insert, and rows deleted while the client was offline never arrive as deletes. If you mirror a table into entities or resources, clear the mirror when `ReadStdbConnectedMessage` reports a connection, before applying that frame's table changes.
 
+### Session resume
+
+The SDK (2.18+) can also resume a lost session in place. Enable it with `StdbPlugin::with_session_resume`:
+
+```rust
+.with_session_resume(AutomaticReconnectOptions::default()) // 1s to 30s backoff, with jitter
+```
+
+A resumed session is the same connection: the `StdbConnection` resource, its client cache, table callbacks and subscriptions all stay in place, and so does the identity. Instead of a disconnect and a new connection, the app sees:
+
+- `ReadStdbReconnectingMessage` before each attempt, with the attempt number, the delay and the error that ended the session or the previous attempt. Meanwhile `StdbConnection::is_active()` is `false` and `StdbConnection::is_reconnecting()` is `true`.
+- `ReadStdbReconnectedMessage` once the session is back. No `StdbConnectedMessage` is sent for it.
+- `ReadStdbSubscriptionAppliedMessage` again for every subscription. The SDK replaces its cache with the replayed rows in one update, so row messages report what changed while the client was away, deletes included. Mirrors do not need clearing.
+
+The SDK retries without a limit. It stops only on a close this client requested, or a token it cannot refresh; a `StdbDisconnectedMessage` then follows, which `with_reconnect` can still retry with a new connection. The two combine: session resume handles dropped sockets, reconnect handles failed first connections and sessions that could not be resumed.
+
+When the token is about to expire or the server rejects it, the resume uses the newest token given to `StdbCommands::set_token` (or a connect option), falling back to the token the server issued the session, which keeps guests resumable. Keep the token fresh with `set_token` if your app refreshes it.
+
+The server still runs `client_disconnected` for the lost connection and `client_connected` for the resumed one, so per-connection server state is rebuilt as usual.
+
 ## Using commands
 
 Use `StdbCommands<C, M>` to connect or disconnect at runtime, optionally overriding the token, URI, or database name configured on the plugin.
@@ -514,3 +534,119 @@ An `App` supports one `StdbPlugin`, and so one module: the connection messages, 
 This crate focuses on table-driven client workflows. Reducer and procedure access still exist through the active `StdbConnection`, but the primary Bevy-facing flow uses message readers for table events. When you need a reducer/procedure completion (or any off-schedule callback) back in the ECS, bridge it with `add_channel_message` / `StdbChannels` as shown in [Reducer and procedure callbacks](#reducer-and-procedure-callbacks).
 
 Special thanks to [`bevy_spacetimedb`](https://docs.rs/bevy_spacetimedb/) for the inspiration!
+
+## Clearing credentials
+
+A connection token is retained in the plugin's configuration so reconnecting can
+reuse the same account. `StdbConnectOptions::default()` sets `token` to `None`,
+which means “keep the configured token,” not “connect without credentials.”
+This matters when logging out:
+
+```text
+Login with token A -> configuration retains A -> connected as account A
+Logout            -> close the connection    -> configuration still retains A
+Connect(default)  -> reuse A                 -> connected as account A again
+```
+
+`clear_token()` explicitly removes the retained credential. The logout flow then
+becomes:
+
+```text
+Disconnect -> clear the configured token -> connect without a token -> guest
+```
+
+Using the `StdbCmds` alias defined above, run this system when the user requests
+logout, rather than on every frame:
+
+```rust
+fn return_to_guest(mut stdb: StdbCmds) {
+    stdb.disconnect();
+    stdb.clear_token();
+    stdb.connect(StdbConnectOptions::default());
+}
+```
+
+These calls queue Bevy commands; their effects occur when the command queue is
+applied. Queue `disconnect()`, `clear_token()`, and `connect()` together and
+in that order. A `None` token in the connect options retains the configured
+token; `clear_token()` explicitly removes it for future attempts. Changing the
+configured token does not change the identity of an already-open connection.
+
+## Connection callback isolation
+
+Closing a socket does not retract callbacks already queued by the SDK or stop
+all work that is still finishing. For example, after logging out of account A
+and connecting as a guest, a late callback from A could refill account data that
+the game just cleared. During a server switch, an old subscription callback could
+also make the new server's subscriptions appear ready.
+
+The channel bridge associates each sender with a connection generation. When a
+`StdbCommands::disconnect()` or `StdbCommands::reconnect()` command is applied,
+it advances that generation and clears the registered Bevy message buffers.
+The bridge then discards queued or late callbacks tagged with an older generation:
+
+```text
+Account A, generation 7
+  |-- callback already forwarded into a Bevy message buffer
+  |-- callback queued in the bridge but not yet forwarded
+  `-- async work still running with a generation-7 sender
+
+Apply disconnect command -> advance to generation 8
+  |-- clear the registered Bevy message buffers
+  |-- discard generation-7 callbacks when draining the bridge
+  `-- discard late results from the old async work too
+
+Connect as guest -> register callbacks with generation-8 senders
+  `-- current callbacks pass through to Bevy message readers
+```
+
+This protects lifecycle, table, subscription, and custom-channel messages. It
+cannot undo callbacks already consumed by a system: the game still owns clearing
+its account data and deciding when the new connection is ready. The generation
+changes on the explicit commands above; a transport disconnect or an automatic
+retry alone does not advance it.
+
+The closed connection's own `on_disconnect` callback belongs to the old
+generation and is discarded too, so the command reports the close itself: one
+`StdbDisconnectedMessage` with `DisconnectIntent::Requested` is written after
+the buffers are cleared, for background- and frame-driven connections alike.
+
+### Custom callbacks must obtain a new sender
+
+`StdbChannels::sender()` now returns a generation-aware sender instead of a raw
+`crossbeam_channel::Sender`. Cloning a sender preserves its generation; it does
+not make an old sender valid for the next connection. Obtain a sender when
+starting work for the current connection, as in the reducer example above:
+
+```rust
+fn create_character(conn: Res<StdbConn>, channels: Res<StdbChannels>) {
+    // Capture the generation of the connection this request belongs to.
+    let tx = channels.sender::<CharacterCreated>();
+    let _ = conn.reducers().create_character_then("Bob".into(), move |_ctx, result| {
+        // If an explicit disconnect happened meanwhile, the bridge discards
+        // this result instead of delivering it to the new account's systems.
+        let _ = tx.send(CharacterCreated { result });
+    });
+}
+```
+
+A successful `send()` means the value was queued, not that it will be delivered;
+the generation check happens when the bridge drains the queue. Avoid keeping a
+sender across logout or server changes. Custom jobs that should survive those
+changes need a channel managed outside this connection-scoped bridge.
+
+### Capture the generation before scheduling connection work
+
+The connection builder captures callback senders before its I/O task is spawned.
+Otherwise an older task could start late and capture the new generation:
+
+```text
+Schedule connection A -> disconnect A -> schedule connection B -> A finally runs
+```
+
+A must keep its original generation even if its task starts after B was requested.
+Capturing before scheduling ensures A's lifecycle callbacks are discarded after
+the explicit disconnect. The regression test
+`reconnect_discards_buffered_and_late_callbacks_from_old_connections` exercises
+buffered messages, queued and late callbacks, cloned old senders, and delivery
+from a current sender.
